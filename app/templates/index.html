@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缺陷分类器归一化校准</title>
+<style>
+  :root { --line:#d7dde5; --ok:#1a7f37; --bad:#c0392b; --muted:#6b7280; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background:#f5f7fa; color:#1f2933; }
+  header { background:#1f2933; color:#fff; padding:14px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; font-size:12px; color:#b8c2cc; }
+  main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid;
+         grid-template-columns: 1fr 1fr; gap:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; }
+  .full { grid-column: 1 / -1; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  input, textarea { width:100%; font:13px ui-monospace, Menlo, Consolas, monospace;
+                    border:1px solid var(--line); border-radius:6px; padding:8px; }
+  textarea { min-height:110px; resize:vertical; }
+  button { margin-top:10px; border:0; border-radius:6px; padding:8px 16px;
+           background:#2563eb; color:#fff; cursor:pointer; font-size:13px; }
+  button.secondary { background:#475569; }
+  button.danger { background:var(--bad); }
+  button:disabled { background:#9aa5b1; cursor:not-allowed; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { border:1px solid var(--line); padding:5px 7px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  pre { background:#0f172a; color:#d1e0ff; border-radius:6px; padding:10px;
+        font-size:12px; overflow:auto; max-height:260px; margin:8px 0 0; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; }
+  .pill.ok { background:#dcfce7; color:var(--ok); }
+  .pill.bad { background:#fee2e2; color:var(--bad); }
+  .muted { color:var(--muted); font-size:12px; }
+  .row { display:flex; gap:10px; align-items:center; }
+  .msg { margin-top:10px; font-size:13px; }
+  .msg.ok { color:var(--ok); } .msg.err { color:var(--bad); }
+  .kv { font-size:12px; } .kv b { font-family:ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>缺陷分类器 · 归一化校准操作页</h1>
+  <p>分批录入特征（每批任意行数、每行 {{ n_features }} 个特征）· 同批号重传替换 · 候选统计量按全部批次合并计算 · 试跑通过后方可发布</p>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 批次录入 / 替换</h2>
+    <label>批号 batch_id</label>
+    <input id="batch_id" placeholder="例如 camera-B-line1-20261130">
+    <label>特征行 rows（JSON 二维数组，批次可长可短）</label>
+    <textarea id="rows" placeholder="[[1.0, 0.2, -0.5, 2.1], [0.8, 0.1, -0.3, 1.9]]"></textarea>
+    <div class="row">
+      <button onclick="uploadBatch()">上传 / 替换批次</button>
+      <span class="muted">重传同一批号会替换旧批，旧试跑随即失效</span>
+    </div>
+    <div id="upload_msg" class="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>2. 当前状态</h2>
+    <div id="status" class="kv">加载中…</div>
+    <div style="margin-top:10px;">
+      <table>
+        <thead><tr><th>批号</th><th>行数 n</th><th>均值 mean</th><th>总体方差 var</th><th></th></tr></thead>
+        <tbody id="batch_rows"><tr><td colspan="5" class="muted">暂无批次</td></tr></tbody>
+      </table>
+    </div>
+    <button class="secondary" onclick="refresh()">刷新状态</button>
+  </section>
+
+  <section class="card full">
+    <h2>3. 同一向量对照试跑（现用 vs 候选）</h2>
+    <label>待分类向量 vector（长度 {{ n_features }}）</label>
+    <input id="vector" placeholder="[1.2, 0.1, -0.4, 2.0]">
+    <div class="row">
+      <button onclick="trial()">试跑对照</button>
+      <span id="trial_pill"></span>
+    </div>
+    <pre id="trial_out">尚无试跑结果</pre>
+  </section>
+
+  <section class="card">
+    <h2>4. 发布候选统计量</h2>
+    <p class="muted">仅当试跑与当前批次指纹一致时允许发布；发布成功后推理整组切换到新统计量，失败则保留现用统计量。</p>
+    <button onclick="publish()">发布</button>
+    <div id="publish_msg" class="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>5. 推理（使用当前现用统计量）</h2>
+    <label>待推理向量 vector（长度 {{ n_features }}）</label>
+    <input id="infer_vector" placeholder="[1.2, 0.1, -0.4, 2.0]">
+    <button class="secondary" onclick="infer()">推理</button>
+    <pre id="infer_out">尚无推理结果</pre>
+  </section>
+</main>
+
+<script>
+const fmt = (arr) => Array.isArray(arr) ? arr.map(v => Number(v).toFixed(3)).join(", ") : arr;
+async function call(url, options) {
+  const resp = await fetch(url, options);
+  const data = await resp.json().catch(() => ({ok:false, error:"非 JSON 响应"}));
+  return { resp, data };
+}
+function setMsg(id, text, ok) {
+  const el = document.getElementById(id);
+  el.textContent = text; el.className = "msg " + (ok ? "ok" : "err");
+}
+async function uploadBatch() {
+  const batch_id = document.getElementById("batch_id").value.trim();
+  let rows;
+  try { rows = JSON.parse(document.getElementById("rows").value); }
+  catch (e) { return setMsg("upload_msg", "rows 不是合法 JSON：" + e.message, false); }
+  const { resp, data } = await call("/api/batches", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ batch_id, rows })
+  });
+  if (!data.ok) return setMsg("upload_msg", "失败：" + data.error, false);
+  setMsg("upload_msg", (data.replaced ? "已替换旧批 " : "已新建批次 ") + data.batch.batch_id +
+    "（n=" + data.batch.n + "），旧试跑已作废", true);
+  render(data.state);
+}
+async function removeBatch(id) {
+  const { data } = await call("/api/batches/" + encodeURIComponent(id), {method:"DELETE"});
+  if (data.ok) render(data.state);
+}
+async function trial() {
+  let vector;
+  try { vector = JSON.parse(document.getElementById("vector").value); }
+  catch (e) { alert("vector 不是合法 JSON：" + e.message); return; }
+  const { data } = await call("/api/trial", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ vector })
+  });
+  if (!data.ok) return alert("试跑失败：" + data.error);
+  document.getElementById("trial_out").textContent = JSON.stringify(data.trial, null, 2);
+  render(data.state);
+}
+async function publish() {
+  const { resp, data } = await call("/api/publish", {method:"POST"});
+  const el = document.getElementById("publish_msg");
+  if (data.ok) {
+    el.className = "msg ok";
+    el.textContent = "发布成功，现用统计量已切换到 revision " + data.publish.revision;
+  } else {
+    el.className = "msg err";
+    el.textContent = "发布被拒绝（现用统计量保留）：" + data.error;
+  }
+  if (data.state) render(data.state);
+}
+async function infer() {
+  let vector;
+  try { vector = JSON.parse(document.getElementById("infer_vector").value); }
+  catch (e) { alert("vector 不是合法 JSON：" + e.message); return; }
+  const { data } = await call("/api/infer", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ vector })
+  });
+  document.getElementById("infer_out").textContent =
+    data.ok ? JSON.stringify(data.inference, null, 2) : ("失败：" + data.error);
+}
+async function refresh() {
+  const { data } = await call("/api/state");
+  if (data.ok) render(data.state);
+}
+function render(s) {
+  document.getElementById("status").innerHTML =
+    "现用版本 revision：<b>" + s.active_revision + "</b>（来源 " + s.active_source + "）<br>" +
+    "现用 mean：<b>[" + fmt(s.active_stats.mean) + "]</b><br>" +
+    "现用 var：<b>[" + fmt(s.active_stats.variance) + "]</b><br>" +
+    "候选 " + (s.candidate
+      ? "mean：<b>[" + fmt(s.candidate.mean) + "]</b><br>候选 var：<b>[" + fmt(s.candidate.variance) + "]</b><br>"
+      : "<span class='muted'>尚无批次</span><br>") +
+    "批次指纹：<b>" + (s.fingerprint || "—") + "</b>";
+  const pill = document.getElementById("trial_pill");
+  pill.innerHTML = s.trial_valid
+    ? '<span class="pill ok">试跑有效，可发布</span>'
+    : '<span class="pill bad">试跑缺失或已失效</span>';
+  const tbody = document.getElementById("batch_rows");
+  if (!s.batches.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无批次</td></tr>';
+  } else {
+    tbody.innerHTML = s.batches.map(b =>
+      "<tr><td>" + b.batch_id + "</td><td>" + b.n + "</td><td>[" + fmt(b.mean) +
+      "]</td><td>[" + fmt(b.variance) + "]</td>" +
+      '<td><button class="danger" style="margin:0;padding:3px 8px" ' +
+      'onclick="removeBatch(\'' + b.batch_id + '\')">删除</button></td></tr>').join("");
+  }
+}
+refresh();
+</script>
+</body>
+</html>
