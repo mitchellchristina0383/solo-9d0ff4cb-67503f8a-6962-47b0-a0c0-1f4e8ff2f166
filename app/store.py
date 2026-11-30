@@ -115,6 +115,19 @@ class Store:
                 "stats": self.classifier.stats_json(),
             }
 
+    def calibration_snapshot(self) -> tuple[int, str, np.ndarray, np.ndarray]:
+        """当前已发布校准的不可变快照 (revision, source, mean 副本, var 副本)。
+
+        送检受理首面时取一次：推理全程使用该副本，此后发布换版不影响在途工件。
+        """
+        with self._lock:
+            return (
+                self.active_revision,
+                self.active_source,
+                np.array(self.classifier.active_mean, dtype=float),
+                np.array(self.classifier.active_var, dtype=float),
+            )
+
     def infer(self, vector) -> dict:
         with self._lock:
             result = self.classifier.classify(

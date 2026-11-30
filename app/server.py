@@ -1,4 +1,4 @@
-"""Flask 操作页：批次录入、候选统计、试跑对照、发布、推理。"""
+"""Flask 操作页：校准（批次/试跑/发布/推理）与双面送检。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import numpy as np
 from flask import Flask, jsonify, render_template, request
 
 from .classifier import N_FEATURES
+from .inspection import WINDOW_SECONDS, InspectionService
 from .store import Store
 
 
@@ -13,6 +14,9 @@ def create_app() -> Flask:
     app = Flask(__name__)
     store = Store()
     app.config["STORE"] = store
+    # 送检服务与校准共用同一个分类器与已发布统计量。
+    inspection = InspectionService(store, store.classifier)
+    app.config["INSPECTION"] = inspection
 
     def error(message: str, status: int = 400):
         return jsonify({"ok": False, "error": message}), status
@@ -20,6 +24,12 @@ def create_app() -> Flask:
     @app.get("/")
     def index():
         return render_template("index.html", n_features=N_FEATURES)
+
+    @app.get("/inspect")
+    def inspect_page():
+        return render_template(
+            "inspect.html", n_features=N_FEATURES, window_seconds=WINDOW_SECONDS
+        )
 
     @app.get("/api/state")
     def get_state():
@@ -122,6 +132,53 @@ def create_app() -> Flask:
         except ValueError as exc:
             return error(str(exc))
         return jsonify({"ok": True, "inference": result})
+
+    # ---------------- 双面送检 ----------------
+    @app.post("/api/inspection/submit")
+    def inspection_submit():
+        payload = request.get_json(silent=True) or {}
+        workpiece_id = str(payload.get("workpiece_id", "")).strip()
+        if not workpiece_id:
+            return error("workpiece_id 不能为空")
+        face = str(payload.get("face", "")).strip()
+        vector = payload.get("vector")
+        try:
+            arr = np.asarray(vector, dtype=float)
+        except (TypeError, ValueError):
+            return error("vector 中存在非数值项")
+        if arr.shape != (N_FEATURES,):
+            return error(f"vector 必须是长度 {N_FEATURES} 的数组")
+        delay_ms = payload.get("delay_ms")
+        if delay_ms is not None:
+            try:
+                delay_ms = int(delay_ms)
+                if delay_ms < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return error("delay_ms 必须是非负整数（毫秒）")
+        try:
+            outcome = inspection.submit(workpiece_id, face, arr, delay_ms)
+        except ValueError as exc:
+            return error(str(exc))
+        return jsonify({"ok": True, **outcome})
+
+    @app.get("/api/inspection/workpieces/<workpiece_id>")
+    def inspection_get(workpiece_id: str):
+        item = inspection.get(workpiece_id)
+        if item is None:
+            return error(f"工件 {workpiece_id} 不存在", 404)
+        return jsonify({"ok": True, "workpiece": item})
+
+    @app.get("/api/inspection/workpieces")
+    def inspection_list():
+        return jsonify(
+            {
+                "ok": True,
+                "window_seconds": WINDOW_SECONDS,
+                "active_revision": store.active_revision,
+                "workpieces": inspection.list_all(),
+            }
+        )
 
     return app
 

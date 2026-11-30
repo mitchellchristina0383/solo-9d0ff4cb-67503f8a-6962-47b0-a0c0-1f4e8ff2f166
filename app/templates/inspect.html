@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工件双面送检台</title>
+<style>
+  :root { --line:#d7dde5; --ok:#1a7f37; --bad:#c0392b; --warn:#b45309; --muted:#6b7280; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background:#f5f7fa; color:#1f2933; }
+  header { background:#1f2933; color:#fff; padding:14px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; font-size:12px; color:#b8c2cc; }
+  main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid;
+         grid-template-columns: 1fr 1fr; gap:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; }
+  .full { grid-column: 1 / -1; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
+  input, select { width:100%; font:13px ui-monospace, Menlo, Consolas, monospace;
+                    border:1px solid var(--line); border-radius:6px; padding:8px; }
+  select { font-family:inherit; }
+  button { margin-top:10px; border:0; border-radius:6px; padding:8px 16px;
+           background:#2563eb; color:#fff; cursor:pointer; font-size:13px; }
+  button.secondary { background:#475569; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { border:1px solid var(--line); padding:5px 7px; text-align:left;
+           vertical-align:top; word-break:break-all; }
+  pre { background:#0f172a; color:#d1e0ff; border-radius:6px; padding:10px;
+        font-size:12px; overflow:auto; max-height:260px; margin:8px 0 0; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px;
+          white-space:nowrap; }
+  .pill.open { background:#e0e7ff; color:#3730a3; }
+  .pill.pass { background:#dcfce7; color:var(--ok); }
+  .pill.reject { background:#fee2e2; color:var(--bad); }
+  .pill.manual { background:#fef3c7; color:var(--warn); }
+  .muted { color:var(--muted); font-size:12px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .msg { margin-top:10px; font-size:13px; }
+  .msg.ok { color:var(--ok); } .msg.err { color:var(--bad); }
+  .kv { font-size:12px; } .kv b { font-family:ui-monospace,monospace; }
+  .wp { border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; }
+  .wp h3 { margin:0 0 6px; font-size:14px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+{% set ws = window_seconds|string -%}
+{% if ws.endswith(".0") %}{% set ws = ws[:-2] %}{% endif -%}
+<header>
+  <h1>工件双面送检台</h1>
+  <p>两台相机分别送检正面 / 侧面 · 首面受理起 {{ ws }} 秒收件窗口 · 两面均按首面受理时已发布的校准版本推理 · 任一面缺陷即拦截，两面合格才放行</p>
+  <nav style="margin-top:8px;">
+    <a href="/inspect" style="color:#fff;text-decoration:underline;">送检台</a>
+    <span style="color:#b8c2cc;"> | </span>
+    <a href="/" style="color:#9ec1ff;text-decoration:none;">← 归一化校准台（发布新版本）</a>
+  </nav>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 送检（填工件号 / 面别 / 特征向量）</h2>
+    <label>工件号 workpiece_id</label>
+    <input id="workpiece_id" placeholder="例如 WP-20261130-001">
+    <label>面别 face</label>
+    <select id="face">
+      <option value="front">front（正面，相机 1）</option>
+      <option value="side">side（侧面，相机 2）</option>
+    </select>
+    <label>特征向量 vector（JSON，长度 {{ n_features }}）</label>
+    <input id="vector" placeholder="[0.1, -0.2, 0.0, 0.3]">
+    <label>推理耗时 delay_ms（演示用，毫秒；可制造跨过收件截止的推理）</label>
+    <input id="delay_ms" placeholder="0" value="0">
+    <div class="row">
+      <button onclick="submitFace()">提交该面</button>
+      <span class="muted">每面只接收一次；窗口截止后到达的面会被拒收</span>
+    </div>
+    <div id="submit_msg" class="msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>2. 按工件号查询</h2>
+    <label>工件号 workpiece_id</label>
+    <input id="query_id" placeholder="WP-20261130-001">
+    <button class="secondary" onclick="queryOne()">查状态 / 终判 / 校准版本</button>
+    <pre id="query_out">尚无查询结果</pre>
+    <p class="muted" style="margin-top:8px;">
+      当前已发布校准版本：<b id="active_rev">…</b>　|　收件窗口：<b>{{ ws }} 秒</b>
+    </p>
+  </section>
+
+  <section class="card full">
+    <h2>3. 在册工件（每秒自动刷新）</h2>
+    <div id="wp_list"><span class="muted">加载中…</span></div>
+  </section>
+</main>
+
+<script>
+const STATE_PILL = {
+  OPEN: ["open", "收件中"],
+  RELEASED: ["pass", "放行 PASS"],
+  REJECTED: ["reject", "拦截 REJECT"],
+  MANUAL_REVIEW: ["manual", "人工复检"]
+};
+const fmt = (arr) => Array.isArray(arr) ? arr.map(v => Number(v).toFixed(2)).join(", ") : arr;
+async function call(url, options) {
+  const resp = await fetch(url, options);
+  const data = await resp.json().catch(() => ({ok:false, error:"非 JSON 响应"}));
+  return { resp, data };
+}
+function setMsg(text, ok) {
+  const el = document.getElementById("submit_msg");
+  el.textContent = text; el.className = "msg " + (ok ? "ok" : "err");
+}
+async function submitFace() {
+  const workpiece_id = document.getElementById("workpiece_id").value.trim();
+  const face = document.getElementById("face").value;
+  let vector;
+  try { vector = JSON.parse(document.getElementById("vector").value); }
+  catch (e) { return setMsg("vector 不是合法 JSON：" + e.message, false); }
+  let delay_ms = parseInt(document.getElementById("delay_ms").value || "0", 10);
+  if (Number.isNaN(delay_ms) || delay_ms < 0) delay_ms = 0;
+  if (!workpiece_id) return setMsg("workpiece_id 不能为空", false);
+  const { data } = await call("/api/inspection/submit", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ workpiece_id, face, vector, delay_ms })
+  });
+  if (!data.ok) return setMsg("请求被拒：" + data.error, false);
+  if (data.accepted) {
+    const wp = data.workpiece;
+    setMsg("已受理 " + workpiece_id + " 的" + (face === "front" ? "正面" : "侧面") +
+      "，钉住校准 revision " + wp.calibration_revision +
+      "，剩余收件时间 " + wp.seconds_remaining + " 秒", true);
+  } else {
+    setMsg("未受理：" + data.reason + "（当前状态 " + data.workpiece.state + "）", false);
+  }
+  refreshList();
+}
+async function queryOne() {
+  const id = document.getElementById("query_id").value.trim();
+  const out = document.getElementById("query_out");
+  if (!id) { out.textContent = "请输入工件号"; return; }
+  const { resp, data } = await call("/api/inspection/workpieces/" + encodeURIComponent(id));
+  if (resp.status === 404) { out.textContent = "未找到工件 " + id; return; }
+  out.textContent = JSON.stringify(data.workpiece, null, 2);
+}
+function faceRows(wp) {
+  return ["front", "side"].map(name => {
+    const f = wp.faces[name];
+    if (!f) return "<tr><td>" + (name === "front" ? "正面 front" : "侧面 side") +
+      "</td><td colspan='4' class='muted'>未收到</td></tr>";
+    const label = f.status === "DONE"
+      ? (f.label + (f.is_defect ? "（缺陷）" : "（合格）"))
+      : "推理中…";
+    return "<tr><td>" + f.face_label + " " + f.face + "</td><td>" + f.status +
+      "</td><td>" + label + "</td><td>" + (f.distance == null ? "—" : Number(f.distance).toFixed(3)) +
+      "</td><td>[" + fmt(f.vector) + "]</td></tr>";
+  }).join("");
+}
+function renderWorkpiece(wp) {
+  const [cls, txt] = STATE_PILL[wp.state] || ["open", wp.state];
+  const rev = "revision " + wp.calibration_revision + "（" + wp.calibration_source + "）";
+  const timing = wp.window_closed
+    ? "收件已截止"
+    : ("收件中，剩余 " + wp.seconds_remaining + " 秒");
+  return '<div class="wp"><h3>' + wp.workpiece_id +
+    ' <span class="pill ' + cls + '">' + txt + '</span>' +
+    ' <span class="muted">校准 ' + rev + '</span></h3>' +
+    '<div class="kv">终判：<b>' + (wp.verdict || "—") + '</b>　' + timing +
+    '<br>说明：' + (wp.reason || "—") +
+    '<br>受理时间：' + wp.opened_at + "　截止时间：" + wp.deadline_at +
+    (wp.judged_at ? "　终判时间：" + wp.judged_at : "") + "</div>" +
+    '<table style="margin-top:8px;"><thead><tr><th>面别</th><th>推理状态</th>' +
+    "<th>分类结果</th><th>最近质心距离</th><th>向量</th></tr></thead><tbody>" +
+    faceRows(wp) + "</tbody></table></div>";
+}
+async function refreshList() {
+  const { data } = await call("/api/inspection/workpieces");
+  if (!data.ok) return;
+  document.getElementById("active_rev").textContent = "revision " + data.active_revision;
+  const el = document.getElementById("wp_list");
+  el.innerHTML = data.workpieces.length
+    ? data.workpieces.map(renderWorkpiece).join("")
+    : '<span class="muted">暂无在检工件</span>';
+}
+refreshList();
+setInterval(refreshList, 1000);
+</script>
+</body>
+</html>

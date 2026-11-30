@@ -1,4 +1,4 @@
-"""交付前自测：合并等价性 + 完整 HTTP 工作流。
+"""交付前自测：合并等价性 + 校准 HTTP 工作流 + 双面送检端到端。
 
 用法（在仓库根目录）：
     python -I tests/selftest.py
@@ -6,8 +6,11 @@
 覆盖：
   A. 统计层：不等长批次的 Welford+Chan 合并 == 拼接后一次 np.mean/np.var；
      同批号替换后的候选 == 新数据一次计算。
-  B. HTTP：分批录入、重传替换、试跑对照、批次变化后旧试跑发布被拒、
+  B. HTTP 校准：分批录入、重传替换、试跑对照、批次变化后旧试跑发布被拒、
      无试跑发布被拒、发布成功后推理整组使用新统计量、发布失败保留现用量。
+  C. HTTP 送检：收件窗口/每面一次/终判后拒收、两面合格放行、缺陷立即拦截、
+     首面钉版且发布换版不影响在途工件、推理跨过收件截止仍参与判定、
+     截止缺面转人工复检且迟到面拒收、一件在算时别的工件照常出结果。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import numpy as np
@@ -27,7 +31,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from app.classifier import N_FEATURES  # noqa: E402
+from app.classifier import N_FEATURES, DefectClassifier  # noqa: E402
 from app.stats import candidate_from_batches, stats_from_rows  # noqa: E402
 
 PASS = 0
@@ -248,9 +252,317 @@ def test_http(data: dict[str, np.ndarray]) -> None:
             print(out)
 
 
+def _start_server() -> tuple[str, subprocess.Popen]:
+    port = 0
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-m", "flask", "--app", "app.server",
+         "run", "--port", str(port)],
+        cwd=ROOT, env={**env, "FLASK_RUN_PORT": str(port)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    wait_ready(base, proc)
+    return base, proc
+
+
+def _publish_revision(base: str, seed: int, rev: int) -> tuple[np.ndarray, np.ndarray]:
+    """用一批可复现特征走完 录入→试跑→发布，返回该版 (mean, var)。"""
+    rng = np.random.default_rng(seed)
+    rows = rng.normal(loc=rev * 0.5, scale=1.0 + 0.1 * rev,
+                      size=(60, N_FEATURES))
+    code, payload = http("POST", base + "/api/batches",
+                         {"batch_id": f"rev{rev}", "rows": rows.tolist()})
+    assert code == 200 and payload["ok"], payload
+    code, payload = http("POST", base + "/api/trial",
+                         {"vector": [0.0] * N_FEATURES})
+    assert code == 200 and payload["ok"], payload
+    code, payload = http("POST", base + "/api/publish")
+    assert code == 200 and payload["ok"], payload
+    return rows.mean(axis=0), rows.var(axis=0)
+
+
+def _wait_state(base: str, wp_id: str, states: set, timeout: float = 16.0):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        code, payload = http(
+            "GET", base + "/api/inspection/workpieces/" + urllib.parse.quote(wp_id))
+        assert code == 200, payload
+        last = payload["workpiece"]
+        if last["state"] in states:
+            return last
+        time.sleep(0.1)
+    raise AssertionError(f"{wp_id} 未在 {timeout}s 内进入 {states}，最后状态 {last}")
+
+
+def _classify_independent(vector, mean, var) -> str:
+    """进程外独立复算标准化最近质心分类标签。"""
+    from app.classifier import DefectClassifier
+    return DefectClassifier().classify(np.asarray(vector, float),
+                                       np.asarray(mean, float),
+                                       np.asarray(var, float))["label"]
+
+
+# 正物质心就在原点附近：零向量在任意版本下都判 intact（独立复算亦如此）。
+INTACT_VEC = [0.0, 0.0, 0.0, 0.0]
+# 缺陷向量：远离原点、贴近 scratch 簇质心 [3,1,-1,0.5]。
+DEFECT_VEC = [3.0, 1.0, -1.0, 0.5]
+
+
+def test_inspection() -> None:
+    print("C. HTTP 双面送检端到端")
+    base, proc = _start_server()
+    try:
+        # ---- C0. 基本校验与查询 ----
+        code, payload = http("GET", base + "/api/inspection/workpieces/NOPE")
+        check("查询不存在工件 → 404", code == 404 and not payload["ok"])
+
+        code, payload = http("POST", base + "/api/inspection/submit",
+                             {"workpiece_id": "BAD", "face": "top",
+                              "vector": INTACT_VEC})
+        check("非法面别 → 400", code == 400 and not payload["ok"])
+
+        code, payload = http("POST", base + "/api/inspection/submit",
+                             {"workpiece_id": "BAD", "face": "front",
+                              "vector": [1.0, 2.0]})
+        check("向量长度不符 → 400", code == 400 and not payload["ok"])
+
+        code, payload = http("POST", base + "/api/inspection/submit",
+                             {"workpiece_id": "BAD", "face": "front",
+                              "vector": INTACT_VEC, "delay_ms": -3})
+        check("负 delay_ms → 400", code == 400 and not payload["ok"])
+
+        # 发布 revision 1，作为送检钉版基线。
+        rev1_mean, rev1_var = _publish_revision(base, seed=101, rev=1)
+        check("独立复算：零向量在 rev1 下为 intact",
+              _classify_independent(INTACT_VEC, rev1_mean, rev1_var) == "intact")
+        check("独立复算：缺陷向量在 rev1 下为非 intact",
+              _classify_independent(DEFECT_VEC, rev1_mean, rev1_var) != "intact")
+
+        # ---- C1. 两面合格 → 放行；每面只接收一次 ----
+        code, p1 = http("POST", base + "/api/inspection/submit",
+                        {"workpiece_id": "WP-PASS", "face": "front",
+                         "vector": INTACT_VEC})
+        check("WP-PASS 正面受理", code == 200 and p1["accepted"]
+              and p1["workpiece"]["calibration_revision"] == 1)
+        code, p_dup = http("POST", base + "/api/inspection/submit",
+                           {"workpiece_id": "WP-PASS", "face": "front",
+                            "vector": INTACT_VEC})
+        check("同面重传被拒收且每面一次",
+              code == 200 and not p_dup["accepted"]
+              and "只接收一次" in p_dup["reason"])
+        code, p2 = http("POST", base + "/api/inspection/submit",
+                        {"workpiece_id": "WP-PASS", "face": "side",
+                         "vector": INTACT_VEC})
+        check("WP-PASS 侧面受理", code == 200 and p2["accepted"])
+        wp = _wait_state(base, "WP-PASS", {"RELEASED", "REJECTED", "MANUAL_REVIEW"})
+        check("两面合格 → 放行 RELEASED/PASS",
+              wp["state"] == "RELEASED" and wp["verdict"] == "PASS")
+        check("放行工件记录校准 revision 1", wp["calibration_revision"] == 1)
+        check("两面推理均完成且标签 intact",
+              all(wp["faces"][f]["status"] == "DONE"
+                  and wp["faces"][f]["label"] == "intact" for f in ("front", "side")))
+
+        # 终判后补交另一面/重传：只返回已有判定。
+        code, p_late = http("POST", base + "/api/inspection/submit",
+                            {"workpiece_id": "WP-PASS", "face": "side",
+                             "vector": DEFECT_VEC})
+        check("终判后重传 → 拒收并回现有判定",
+              code == 200 and not p_late["accepted"]
+              and p_late["workpiece"]["state"] == "RELEASED")
+        code, payload = http("GET", base + "/api/inspection/workpieces/WP-PASS")
+        check("重传不改变原判定与原向量",
+              payload["workpiece"]["faces"]["side"]["vector"] == INTACT_VEC)
+
+        # ---- C2. 任一面缺陷 → 立即拦截（无需等另一面/截止） ----
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-REJ", "face": "front", "vector": DEFECT_VEC})
+        wp = _wait_state(base, "WP-REJ", {"REJECTED"})
+        check("正面缺陷 → 立即 REJECTED",
+              wp["state"] == "REJECTED" and wp["verdict"] == "REJECT")
+        check("拦截理由点出缺陷面与标签", "缺陷" in wp["reason"])
+        # 终判后另一面再送来，仍只回已有拦截判定。
+        code, p_after = http("POST", base + "/api/inspection/submit",
+                             {"workpiece_id": "WP-REJ", "face": "side",
+                              "vector": INTACT_VEC})
+        check("拦截后补交侧面 → 拒收，维持 REJECTED",
+              not p_after["accepted"]
+              and p_after["workpiece"]["state"] == "REJECTED")
+
+        # ---- C3. 换版钉版：在途工件继续用首面受理时的 rev1 ----
+        # 先送正面（钉住 rev1），随后发布 rev2，再送侧面；两面都必须按 rev1 推理。
+        code, p_pin = http("POST", base + "/api/inspection/submit",
+                           {"workpiece_id": "WP-PIN", "face": "front",
+                            "vector": INTACT_VEC})
+        check("WP-PIN 正面受理并钉住 revision 1",
+              p_pin["accepted"] and p_pin["workpiece"]["calibration_revision"] == 1)
+        rev2_mean, rev2_var = _publish_revision(base, seed=202, rev=2)
+        code, state = http("GET", base + "/api/state")
+        check("换版后全局现用为 revision 2",
+              state["state"]["active_revision"] == 2)
+        # 新工件首面此时应钉住 rev2，而在途 WP-PIN 仍是 rev1。
+        code, p_new = http("POST", base + "/api/inspection/submit",
+                           {"workpiece_id": "WP-NEWREV", "face": "front",
+                            "vector": INTACT_VEC})
+        check("换版后新工件钉住 revision 2",
+              p_new["workpiece"]["calibration_revision"] == 2)
+        # 第二面先补齐再等终判，避免只交一面等到截止被转人工。
+        code, p_new_side = http("POST", base + "/api/inspection/submit",
+                                {"workpiece_id": "WP-NEWREV", "face": "side",
+                                 "vector": INTACT_VEC})
+        check("WP-NEWREV 侧面受理", p_new_side["accepted"] is True)
+        code, p_side = http("POST", base + "/api/inspection/submit",
+                            {"workpiece_id": "WP-PIN", "face": "side",
+                             "vector": INTACT_VEC})
+        check("WP-PIN 侧面在换版后受理，仍属 revision 1",
+              p_side["accepted"]
+              and p_side["workpiece"]["calibration_revision"] == 1)
+        wp = _wait_state(base, "WP-PIN", {"RELEASED", "REJECTED", "MANUAL_REVIEW"})
+        check("WP-PIN 终判记录 revision 1（未被 rev2 污染）",
+              wp["state"] == "RELEASED" and wp["calibration_revision"] == 1)
+        # 独立复算：WP-PIN 两面距离应等于按 rev1 统计量算的值，而非 rev2。
+        clf = DefectClassifier()
+        for face in ("front", "side"):
+            exp1 = clf.classify(np.array(INTACT_VEC), rev1_mean, rev1_var)
+            exp2 = clf.classify(np.array(INTACT_VEC), rev2_mean, rev2_var)
+            got = wp["faces"][face]["distance"]
+            check(f"WP-PIN {face} 按 rev1 复算距离一致（且不同于 rev2）",
+                  np.isclose(got, exp1["distance"])
+                  and not np.isclose(got, exp2["distance"]))
+        wp_new = _wait_state(base, "WP-NEWREV", {"RELEASED", "REJECTED",
+                                                 "MANUAL_REVIEW"})
+        check("WP-NEWREV 全程使用 revision 2",
+              wp_new["calibration_revision"] == 2
+              and wp_new["state"] == "RELEASED")
+
+        # ---- C4. 推理跨过收件截止：截止前收下、截止后算完仍参与判定 ----
+        t0 = time.monotonic()
+        # 正面延迟 12s（窗口 10s），截止前受理、截止后才算完。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-LATE-OK", "face": "front",
+              "vector": INTACT_VEC, "delay_ms": 12000})
+        time.sleep(0.2)
+        # 侧面快速受理并很快算完；此时窗口仍开着，不能因正面在算而误判。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-LATE-OK", "face": "side",
+              "vector": INTACT_VEC, "delay_ms": 0})
+        time.sleep(0.8)
+        code, payload = http(
+            "GET", base + "/api/inspection/workpieces/WP-LATE-OK")
+        mid = payload["workpiece"]
+        check("正面在算时不误判：状态仍 OPEN、侧面已 DONE",
+              mid["state"] == "OPEN"
+              and mid["faces"]["side"]["status"] == "DONE"
+              and mid["faces"]["front"]["status"] == "PENDING")
+
+        # 并行：一个只交正面且长推理的缺陷件，验证截止后算完仍拦截。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-LATE-DEFECT", "face": "front",
+              "vector": DEFECT_VEC, "delay_ms": 12000})
+
+        # 并行：只交一面的工件，截止且算完 → 人工复检；迟到面拒收。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-MANUAL", "face": "front",
+              "vector": INTACT_VEC, "delay_ms": 0})
+
+        # 并行：用于验证“一件在算时，别的工件也能出结果”。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-CONCURRENT", "face": "front",
+              "vector": INTACT_VEC, "delay_ms": 12000})
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-CONCURRENT", "face": "side",
+              "vector": INTACT_VEC, "delay_ms": 0})
+        # 侧面无延迟，应在 10 秒窗口内很快完成；但因正面在算，终判需等正面。
+        # 另取一个完全无延迟的工件，确认它能在长推理进行期间照常出终判。
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-FAST", "face": "front", "vector": INTACT_VEC})
+        http("POST", base + "/api/inspection/submit",
+             {"workpiece_id": "WP-FAST", "face": "side", "vector": INTACT_VEC})
+        fast = _wait_state(base, "WP-FAST", {"RELEASED"}, timeout=5)
+        check("别的工件在长推理进行期间照常出结果（WP-FAST 放行）",
+              fast["state"] == "RELEASED"
+              and time.monotonic() - t0 < 10)
+
+        # 等 WP-MANUAL 自身的收件窗口关闭（它在 t0 之后才创建，不能用全局 t0 计时），
+        # 再补交侧面 → 应被拒收。reaper 与请求存在竞态：可能先命中“窗口截止”分支，
+        # 也可能工件已被转人工复检（终态）；两种情况下迟到的面都必须拒收。
+        closed_deadline = time.monotonic() + 12
+        while time.monotonic() < closed_deadline:
+            _, cur = http("GET",
+                          base + "/api/inspection/workpieces/WP-MANUAL")
+            if cur["workpiece"]["window_closed"]:
+                break
+            time.sleep(0.1)
+        check("WP-MANUAL 收件窗口已关闭", cur["workpiece"]["window_closed"] is True)
+        code, p_cut = http("POST", base + "/api/inspection/submit",
+                           {"workpiece_id": "WP-MANUAL", "face": "side",
+                            "vector": INTACT_VEC})
+        check("截止后到达的面被拒收（窗口截止或已终判）",
+              not p_cut["accepted"]
+              and ("截止" in p_cut["reason"] or "终判" in p_cut["reason"])
+              and p_cut["workpiece"]["state"] in ("OPEN", "MANUAL_REVIEW"))
+
+        manual = _wait_state(base, "WP-MANUAL", {"MANUAL_REVIEW"})
+        check("截止缺面且已收面算完 → 人工复检",
+              manual["state"] == "MANUAL_REVIEW"
+              and manual["verdict"] == "MANUAL_REVIEW"
+              and "缺少侧面" in manual["reason"])
+        # 人工复检也是终态：再次补交仍只回已有判定。
+        code, p_again = http("POST", base + "/api/inspection/submit",
+                             {"workpiece_id": "WP-MANUAL", "face": "side",
+                              "vector": INTACT_VEC})
+        check("人工复检后补交 → 仍拒收且维持复检结论",
+              not p_again["accepted"]
+              and p_again["workpiece"]["state"] == "MANUAL_REVIEW")
+
+        late_ok = _wait_state(base, "WP-LATE-OK", {"RELEASED"}, timeout=6)
+        check("跨截止推理：截止前收下的正面算完后两面合格 → 放行",
+              late_ok["state"] == "RELEASED"
+              and all(late_ok["faces"][f]["status"] == "DONE"
+                      for f in ("front", "side"))
+              and late_ok["faces"]["front"]["finished_at"] is not None)
+
+        late_def = _wait_state(base, "WP-LATE-DEFECT", {"REJECTED"}, timeout=6)
+        check("跨截止推理：截止后算完的缺陷面仍参与判定 → 拦截",
+              late_def["state"] == "REJECTED"
+              and late_def["faces"]["front"]["is_defect"] is True)
+
+        concurrent = _wait_state(base, "WP-CONCURRENT", {"RELEASED"}, timeout=6)
+        check("WP-CONCURRENT 长推理正面算完后正常放行",
+              concurrent["state"] == "RELEASED")
+
+        # ---- C5. 列表页与页面可访问 ----
+        code, payload = http("GET", base + "/api/inspection/workpieces")
+        ids = {w["workpiece_id"] for w in payload["workpieces"]}
+        check("列表接口返回全部在册工件且窗口为 10 秒",
+              code == 200 and payload["window_seconds"] == 10.0
+              and {"WP-PASS", "WP-REJ", "WP-PIN", "WP-MANUAL",
+                   "WP-LATE-OK", "WP-LATE-DEFECT", "WP-CONCURRENT",
+                   "WP-FAST", "WP-NEWREV"} <= ids)
+        with urllib.request.urlopen(base + "/inspect", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        check("送检页 200 且含标题与窗口说明",
+              resp.status == 200 and "双面送检" in html and "收件窗口" in html)
+    finally:
+        proc.terminate()
+        try:
+            out = proc.communicate(timeout=10)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out = proc.communicate()[0]
+        if FAIL:
+            print("---- 服务输出 ----")
+            print(out)
+
+
 def main() -> int:
     data = test_statistics()
     test_http(data)
+    test_inspection()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 1 if FAIL else 0
 
